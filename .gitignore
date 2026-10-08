@@ -1,0 +1,7 @@
+.ufbt/
+dist/
+build/
+*.fap
+*.o
+*.d
+.DS_Store
