@@ -1,7 +1,13 @@
 .ufbt/
+.vscode/
 dist/
 build/
+__pycache__/
+captures/
 *.fap
 *.o
 *.d
+*.mfkey32.log
+*.nested.log
+mf_classic_dict_user.nfc
 .DS_Store

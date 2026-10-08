@@ -1,14 +1,80 @@
 # MFC Workbench
 
-A guided Flipper Zero workflow for authorized recovery of MIFARE Classic credentials, including compatible Schlage 13.56 MHz MIFARE Classic fobs.
+A guided Flipper Zero workflow for authorized recovery and duplication of MIFARE Classic credentials, including compatible Schlage 13.56 MHz MIFARE Classic fobs.
 
-The project will combine card inspection, reader nonce capture, on-device recovery, optional desktop acceleration, and final verification in one stateful workflow.
+MFC Workbench keeps the process in one place:
 
-Use only with credentials and readers you own or are explicitly authorized to test.
+1. Read and save the source fob.
+2. Capture authentication nonce pairs from an authorized reader.
+3. Recover sector keys on the Flipper with MFKey or hand the job to a desktop computer.
+4. Re-read the fob with the recovered dictionary and verify that every sector is available.
+5. Use the saved NFC file with the standard Flipper NFC app for emulation or an authorized transfer to compatible media.
 
-## Status
+## Important compatibility note
 
-Initial development. The first implementation is tracked through pull requests.
+"Schlage" is the credential brand, not the radio protocol. This project targets Schlage credentials that identify as MIFARE Classic 1K/4K. It does not claim support for Schlage DESFire, Seos, 125 kHz proximity credentials, mobile credentials, or every Schlage product.
+
+## Current state
+
+The first working slice is available on the `feat/workflow-foundation` branch:
+
+- A buildable Flipper Zero FAP with an authorization gate and step-by-step menu.
+- Artifact detection for saved NFC files, `.mfkey32.log`/`.nested.log`, and the user key dictionary.
+- Deferred launch into the stock NFC and MFKey apps, with automatic return to MFC Workbench.
+- A tested desktop handoff wrapper for `mfkey_desktop_cli --auto`.
+- Host tests for workflow ordering and desktop command construction.
+
+Direct in-app card polling and reader nonce capture are the next implementation slices. The current version deliberately uses the maintained stock NFC/MFKey implementations instead of duplicating fragile protocol code before those integrations are tested.
+
+## Build
+
+Requirements: `uv` or Python 3.8+ with `ufbt` installed.
+
+    uvx --python 3.12 ufbt
+
+The FAP is written to:
+
+    dist/mfc_workbench.fap
+
+Install it under `apps/NFC/` on the Flipper SD card. Install MFKey from the official Flipper Apps Catalog for on-device recovery.
+
+## Test
+
+    make test
+    uvx --python 3.12 ufbt
+
+## Desktop handoff
+
+Install a verified release of `mfkey_desktop_cli`, connect the Flipper over USB, close qFlipper, and run:
+
+    python3 desktop/mfcw.py auto
+
+If the solver is not on `PATH`:
+
+    python3 desktop/mfcw.py auto --solver /path/to/mfkey_desktop_cli
+
+Optional flags:
+
+    --port /dev/ttyACM0
+    --out captures
+    --accept-disclaimer
+
+The wrapper executes the solver directly without a shell. The upstream solver pulls nonce logs, performs recovery, and uploads merged dictionaries back to `/ext/nfc/assets/`.
+
+## Design
+
+See `docs/architecture.md` for the state machine, file contracts, and planned direct integrations.
+
+## Responsible use
+
+Use this software only with credentials and readers you own or are explicitly authorized to test. It is intended for interoperability, migration, backup, education, and authorized security research. Access-control policy and local law still apply.
+
+## Credits
+
+- Flipper Devices for the firmware, NFC stack, uFBT, and MFKey documentation.
+- noproto and contributors for the MFKey Flipper app.
+- phntm-lab and contributors for `mfkey_desktop_cli`.
+- RfidResearchGroup/Proxmark3 contributors for the underlying public Crypto-1 research.
 
 ## License
 
