@@ -6,7 +6,7 @@ MFC Workbench keeps the process in one place:
 
 1. Read and save the source fob.
 2. Capture authentication nonce pairs from an authorized reader.
-3. Recover sector keys on the Flipper with MFKey or hand the job to a desktop computer.
+3. Recover sector keys inside MFC Workbench or optionally hand the job to a desktop computer.
 4. Re-read the fob with the recovered dictionary and verify that every sector is available.
 5. Use the saved NFC file with the standard Flipper NFC app for emulation or an authorized transfer to compatible media.
 
@@ -22,11 +22,13 @@ The current development build includes:
 - Direct on-device NFC protocol scanning rejects non-MIFARE-Classic credentials before recovery.
 - Direct in-app source-card polling uses the Flipper key dictionaries, reports sector/key coverage, and saves `/ext/nfc/MFC_<UID>.nfc` without launching the stock NFC app.
 - Direct in-app reader nonce capture writes MFKey32-compatible authentication pairs without launching the stock NFC app.
+- Embedded on-device Crypto-1/MFKey recovery runs on a cancellable worker and updates the user dictionary without launching another FAP.
 - Artifact detection for saved NFC files, `.mfkey32.log`/`.nested.log`, and the user key dictionary.
-- A tested desktop handoff wrapper for `mfkey_desktop_cli --auto`.
-- Host tests for workflow ordering, capture completion, and desktop command construction.
+- Semantic verification marks the workflow complete only when a saved MIFARE Classic image contains every sector.
+- An optional tested desktop handoff wrapper for `mfkey_desktop_cli --auto`.
+- Host tests for workflow ordering, capture completion, filenames, recovery status, and desktop command construction.
 
-Embedded MFKey recovery is the next implementation slice. The current version scans, reads, and saves source credentials and captures reader authentication pairs directly inside MFC Workbench; recovery still uses maintained external implementations until the embedded engine is hardware-tested.
+All required workflow stages now execute inside MFC Workbench. The desktop solver remains an optional accelerator/interoperability path, not a required application dependency.
 
 ## Build
 
@@ -38,7 +40,7 @@ The FAP is written to:
 
     dist/mfc_workbench.fap
 
-Install it under `apps/NFC/` on the Flipper SD card. Install MFKey from the official Flipper Apps Catalog for on-device recovery.
+Install it under `apps/NFC/` on the Flipper SD card. No separate NFC or MFKey application is required for the workflow.
 
 ## Test
 

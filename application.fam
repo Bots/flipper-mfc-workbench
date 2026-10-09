@@ -6,9 +6,28 @@ App(
     requires=["gui", "storage"],
     targets=["f7"],
     stack_size=4 * 1024,
-    sources=["mfc_workbench.c", "src/*.c"],
+    sources=[
+        "mfc_workbench.c",
+        "src/*.c",
+        "vendor/mfkey/crypto1.c",
+        "vendor/mfkey/mfkey.c",
+        "vendor/mfkey/mfkey_attack.c",
+        "vendor/mfkey/mfkey_batch_prelude.c",
+        "vendor/mfkey/mfkey_bs_verify.c",
+        "vendor/mfkey/mfkey_recovery.c",
+        "vendor/mfkey/mfkey_state_expansion.c",
+    ],
     fap_category="NFC",
     fap_author="Bots",
     fap_description="Guided MIFARE Classic recovery workflow",
-    fap_version="0.4.0",
+    fap_version="0.5.0",
+)
+
+App(
+    appid="mfkey_init_plugin",
+    apptype=FlipperAppType.PLUGIN,
+    entry_point="init_plugin_ep",
+    requires=["mfc_workbench"],
+    sources=["vendor/mfkey/init_plugin.c"],
+    fal_embedded=True,
 )
