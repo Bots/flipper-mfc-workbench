@@ -5,7 +5,7 @@
 #include <gui/modules/popup.h>
 #include <gui/modules/submenu.h>
 #include <gui/view_dispatcher.h>
-#include <loader/loader.h>
+
 #include <nfc/nfc.h>
 #include <nfc/nfc_device.h>
 #include <nfc/nfc_listener.h>
@@ -21,7 +21,9 @@
 #include "src/card_classification.h"
 #include "src/capture_policy.h"
 #include "src/mfkey32_logger.h"
+#include "src/mfkey_embedded.h"
 #include "src/read_result.h"
+#include "src/recovery_status.h"
 #include "src/workflow_state.h"
 
 #define NFC_FOLDER       EXT_PATH("nfc")
@@ -29,7 +31,6 @@
 #define NESTED_LOG_PATH  EXT_PATH("nfc/.nested.log")
 #define USER_DICT_PATH   EXT_PATH("nfc/assets/mf_classic_dict_user.nfc")
 #define SYSTEM_DICT_PATH EXT_PATH("nfc/assets/mf_classic_dict.nfc")
-#define MFKEY_APP_PATH   EXT_PATH("apps/NFC/mfkey.fap")
 
 #define VIEW_MENU            0
 #define VIEW_SCAN            1
@@ -43,6 +44,8 @@ typedef enum {
     CustomEventReadProgress,
     CustomEventReadComplete,
     CustomEventReadFailed,
+    CustomEventRecoveryProgress,
+    CustomEventRecoveryComplete,
 } WorkbenchCustomEvent;
 
 typedef enum {
@@ -60,7 +63,8 @@ typedef struct {
     ViewDispatcher* dispatcher;
     Submenu* menu;
     Popup* popup;
-    Loader* loader;
+    FuriString* popup_text;
+
     Storage* storage;
     DialogsApp* dialogs;
     Nfc* nfc;
@@ -77,14 +81,30 @@ typedef struct {
     uint8_t read_sectors;
     uint8_t read_keys;
     uint8_t read_total_sectors;
+    MfcMfkeyEngine* recovery_engine;
+    FuriTimer* recovery_timer;
+    bool recovery_active;
+    uint32_t recovery_tick;
 } WorkbenchApp;
+
+static void stop_scan(WorkbenchApp* app);
+static void stop_capture(WorkbenchApp* app);
+static void stop_card_read(WorkbenchApp* app);
 
 static bool path_exists(WorkbenchApp* app, const char* path) {
     return storage_common_stat(app->storage, path, NULL) == FSE_OK;
 }
 
-static MfcCardFamily inspect_saved_cards(WorkbenchApp* app) {
-    MfcCardFamily status = MfcCardFamilyUnknown;
+typedef struct {
+    MfcCardFamily family;
+    bool complete;
+} SavedCardInspection;
+
+static SavedCardInspection inspect_saved_cards(WorkbenchApp* app) {
+    SavedCardInspection inspection = {
+        .family = MfcCardFamilyUnknown,
+        .complete = false,
+    };
     File* directory = storage_file_alloc(app->storage);
     NfcDevice* device = nfc_device_alloc();
     FuriString* path = furi_string_alloc();
@@ -99,10 +119,16 @@ static MfcCardFamily inspect_saved_cards(WorkbenchApp* app) {
                 nfc_device_clear(device);
                 if(nfc_device_load(device, furi_string_get_cstr(path))) {
                     if(nfc_device_get_protocol(device) == NfcProtocolMfClassic) {
-                        status = MfcCardFamilyMifareClassic;
-                        break;
+                        inspection.family = MfcCardFamilyMifareClassic;
+                        const MfClassicData* data =
+                            nfc_device_get_data(device, NfcProtocolMfClassic);
+                        if(mf_classic_is_card_read(data)) {
+                            inspection.complete = true;
+                            break;
+                        }
+                        continue;
                     }
-                    status = MfcCardFamilyUnsupported;
+                    inspection.family = MfcCardFamilyUnsupported;
                 }
             }
         }
@@ -112,7 +138,7 @@ static MfcCardFamily inspect_saved_cards(WorkbenchApp* app) {
     furi_string_free(path);
     nfc_device_free(device);
     storage_file_free(directory);
-    return status;
+    return inspection;
 }
 
 static void show_message(
@@ -139,26 +165,16 @@ static bool confirm_action(WorkbenchApp* app, const char* header, const char* te
     return result == DialogMessageButtonRight;
 }
 
-static void launch_then_return(WorkbenchApp* app, const char* target) {
-    FuriString* self_path = furi_string_alloc();
-    furi_check(loader_get_application_launch_path(app->loader, self_path));
-    loader_enqueue_launch(app->loader, target, NULL, LoaderDeferredLaunchFlagGui);
-    loader_enqueue_launch(
-        app->loader, furi_string_get_cstr(self_path), NULL, LoaderDeferredLaunchFlagGui);
-    furi_string_free(self_path);
-    view_dispatcher_stop(app->dispatcher);
-}
-
 static MfcWorkflowArtifacts inspect_artifacts(WorkbenchApp* app) {
-    MfcCardFamily card_status = inspect_saved_cards(app);
+    SavedCardInspection card = inspect_saved_cards(app);
     MfcWorkflowArtifacts artifacts = {
         .authorized = true,
-        .card_present = card_status != MfcCardFamilyUnknown,
-        .card_is_mifare_classic = card_status == MfcCardFamilyMifareClassic,
+        .card_present = card.family != MfcCardFamilyUnknown,
+        .card_is_mifare_classic = card.family == MfcCardFamilyMifareClassic,
         .reader_nonces_present = path_exists(app, MFKEY32_LOG_PATH) ||
                                  path_exists(app, NESTED_LOG_PATH),
         .recovered_keys_present = path_exists(app, USER_DICT_PATH),
-        .verified_read_complete = false,
+        .verified_read_complete = card.complete,
     };
     return artifacts;
 }
@@ -174,6 +190,62 @@ static void show_status(WorkbenchApp* app) {
         mfc_workflow_step_label(step));
     show_message(app, "Workflow status", furi_string_get_cstr(text), "Back", NULL);
     furi_string_free(text);
+}
+
+static void recovery_completion_callback(void* context) {
+    WorkbenchApp* app = context;
+    view_dispatcher_send_custom_event(app->dispatcher, CustomEventRecoveryComplete);
+}
+
+static void recovery_timer_callback(void* context) {
+    WorkbenchApp* app = context;
+    view_dispatcher_send_custom_event(app->dispatcher, CustomEventRecoveryProgress);
+}
+
+static void stop_recovery(WorkbenchApp* app) {
+    if(app->recovery_timer) furi_timer_stop(app->recovery_timer);
+    if(app->recovery_engine) {
+        mfc_mfkey_engine_free(app->recovery_engine);
+        app->recovery_engine = NULL;
+    }
+    app->recovery_active = false;
+    if(!app->nfc) app->nfc = nfc_alloc();
+}
+
+static bool start_recovery(WorkbenchApp* app) {
+    if(!path_exists(app, MFKEY32_LOG_PATH) && !path_exists(app, NESTED_LOG_PATH)) {
+        show_message(
+            app,
+            "No captured nonces",
+            "Capture an authorized\nreader before starting\nkey recovery.",
+            "Back",
+            NULL);
+        return false;
+    }
+
+    stop_scan(app);
+    stop_capture(app);
+    stop_card_read(app);
+    if(app->nfc) {
+        nfc_free(app->nfc);
+        app->nfc = NULL;
+    }
+
+    app->recovery_engine = mfc_mfkey_engine_alloc(recovery_completion_callback, app);
+    app->recovery_active = true;
+    app->recovery_tick = 0;
+    popup_reset(app->popup);
+    popup_set_header(app->popup, "Recovering keys", 64, 10, AlignCenter, AlignTop);
+    popup_set_text(
+        app->popup,
+        "Initializing on-device\nCrypto-1 recovery...\nBack cancels",
+        64,
+        34,
+        AlignCenter,
+        AlignCenter);
+    view_dispatcher_switch_to_view(app->dispatcher, VIEW_SCAN);
+    furi_timer_start(app->recovery_timer, furi_ms_to_ticks(1000));
+    return mfc_mfkey_engine_start(app->recovery_engine);
 }
 
 static void stop_scan(WorkbenchApp* app) {
@@ -409,15 +481,67 @@ static bool save_read_device(WorkbenchApp* app, FuriString* saved_path) {
 static bool custom_event_callback(void* context, uint32_t event) {
     WorkbenchApp* app = context;
 
+    if(event == CustomEventRecoveryProgress) {
+        if(!app->recovery_active) return true;
+        app->recovery_tick++;
+        MfcMfkeyStatus status;
+        mfc_mfkey_engine_get_status(app->recovery_engine, &status);
+        furi_string_printf(
+            app->popup_text,
+            "%s%s\nElapsed: %lus  ETA: %ds\nKeys: %d  Work: %d/%d",
+            mfc_recovery_phase_label(status.phase),
+            mfc_recovery_activity_marker(app->recovery_tick),
+            app->recovery_tick,
+            status.eta_seconds,
+            status.unique_cracked,
+            status.completed,
+            status.total);
+        popup_set_text(
+            app->popup, furi_string_get_cstr(app->popup_text), 64, 34, AlignCenter, AlignCenter);
+        return true;
+    }
+
+    if(event == CustomEventRecoveryComplete) {
+        if(!app->recovery_active) return true;
+        MfcMfkeyStatus status;
+        mfc_mfkey_engine_get_status(app->recovery_engine, &status);
+        stop_recovery(app);
+        popup_reset(app->popup);
+
+        const bool success = status.phase == MfcRecoveryPhaseComplete;
+        const char* error_text = status.error == 0 ? "No nonce log found" :
+                                 status.error == 1 ? "Nonces already solved" :
+                                                     "Not enough free RAM";
+        FuriString* text = furi_string_alloc();
+        if(success) {
+            furi_string_printf(
+                text,
+                "Recovered %d unique keys.\nUser dictionary updated.\nRe-read to verify sectors.",
+                status.unique_cracked);
+        } else {
+            furi_string_set_str(text, error_text);
+        }
+        show_message(
+            app,
+            success ? "Recovery complete" : "Recovery failed",
+            furi_string_get_cstr(text),
+            "Back",
+            NULL);
+        furi_string_free(text);
+        view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+        return true;
+    }
+
     if(event == CustomEventReadProgress) {
         if(!app->read_active) return true;
-        FuriString* text = furi_string_alloc_printf(
+        furi_string_printf(
+            app->popup_text,
             "Keep the fob against\nthe Flipper\nSectors: %u/%u  Keys: %u",
             app->read_sectors,
             app->read_total_sectors,
             app->read_keys);
-        popup_set_text(app->popup, furi_string_get_cstr(text), 64, 34, AlignCenter, AlignCenter);
-        furi_string_free(text);
+        popup_set_text(
+            app->popup, furi_string_get_cstr(app->popup_text), 64, 34, AlignCenter, AlignCenter);
         return true;
     }
 
@@ -512,16 +636,7 @@ static void menu_callback(void* context, uint32_t index) {
         }
         break;
     case ActionRecoverDevice:
-        if(path_exists(app, MFKEY_APP_PATH)) {
-            launch_then_return(app, MFKEY_APP_PATH);
-        } else {
-            show_message(
-                app,
-                "MFKey not installed",
-                "Install MFKey from the\nFlipper Apps Catalog, then\nreturn to this workflow.",
-                "Back",
-                NULL);
-        }
+        start_recovery(app);
         break;
     case ActionRecoverDesktop:
         show_message(
@@ -542,7 +657,7 @@ static void menu_callback(void* context, uint32_t index) {
     case ActionAbout:
         show_message(
             app,
-            "MFC Workbench 0.4",
+            "MFC Workbench 0.5",
             "For MIFARE Classic cards\nyou own or have explicit\npermission to test. GPLv3.",
             "Back",
             NULL);
@@ -554,6 +669,12 @@ static void menu_callback(void* context, uint32_t index) {
 
 static bool navigation_callback(void* context) {
     WorkbenchApp* app = context;
+    if(app->recovery_active) {
+        stop_recovery(app);
+        popup_reset(app->popup);
+        view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+        return true;
+    }
     if(app->read_active) {
         stop_card_read(app);
         popup_reset(app->popup);
@@ -579,13 +700,13 @@ static bool navigation_callback(void* context) {
 static WorkbenchApp* app_alloc(void) {
     WorkbenchApp* app = malloc(sizeof(WorkbenchApp));
     app->gui = furi_record_open(RECORD_GUI);
-    app->loader = furi_record_open(RECORD_LOADER);
     app->storage = furi_record_open(RECORD_STORAGE);
     app->dialogs = furi_record_open(RECORD_DIALOGS);
     app->nfc = nfc_alloc();
     app->dispatcher = view_dispatcher_alloc();
     app->menu = submenu_alloc();
     app->popup = popup_alloc();
+    app->popup_text = furi_string_alloc();
     app->scanner = NULL;
     app->scan_active = false;
     app->listener = NULL;
@@ -599,12 +720,17 @@ static WorkbenchApp* app_alloc(void) {
     app->read_sectors = 0;
     app->read_keys = 0;
     app->read_total_sectors = 0;
+    app->recovery_engine = NULL;
+    app->recovery_timer = furi_timer_alloc(recovery_timer_callback, FuriTimerTypePeriodic, app);
+    app->recovery_active = false;
+    app->recovery_tick = 0;
 
     submenu_set_header(app->menu, "MFC Workbench");
     submenu_add_item(app->menu, "Workflow status", ActionStatus, menu_callback, app);
     submenu_add_item(app->menu, "1. Scan/read source fob", ActionReadCard, menu_callback, app);
     submenu_add_item(app->menu, "2. Capture reader", ActionCaptureReader, menu_callback, app);
-    submenu_add_item(app->menu, "3A. Recover on Flipper", ActionRecoverDevice, menu_callback, app);
+    submenu_add_item(
+        app->menu, "3A. Recover keys in app", ActionRecoverDevice, menu_callback, app);
     submenu_add_item(app->menu, "3B. Desktop handoff", ActionRecoverDesktop, menu_callback, app);
     submenu_add_item(app->menu, "4. Re-read and verify", ActionVerify, menu_callback, app);
     submenu_add_item(app->menu, "About", ActionAbout, menu_callback, app);
@@ -622,16 +748,18 @@ static void app_free(WorkbenchApp* app) {
     stop_scan(app);
     stop_capture(app);
     stop_card_read(app);
+    stop_recovery(app);
+    furi_timer_free(app->recovery_timer);
     view_dispatcher_remove_view(app->dispatcher, VIEW_MENU);
     view_dispatcher_remove_view(app->dispatcher, VIEW_SCAN);
     popup_free(app->popup);
+    furi_string_free(app->popup_text);
     submenu_free(app->menu);
     view_dispatcher_free(app->dispatcher);
     nfc_device_free(app->read_device);
-    nfc_free(app->nfc);
+    if(app->nfc) nfc_free(app->nfc);
     furi_record_close(RECORD_DIALOGS);
     furi_record_close(RECORD_STORAGE);
-    furi_record_close(RECORD_LOADER);
     furi_record_close(RECORD_GUI);
     free(app);
 }

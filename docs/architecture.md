@@ -17,13 +17,17 @@ The pure C state machine in `src/workflow_state.c` orders six states:
 
 An unsupported-card state prevents a DESFire, Seos, or unrelated NFC credential from being treated as MIFARE Classic.
 
-## Current integration boundary
+## In-process integration boundary
 
-Version 0.1 uses Flipper's deferred loader queue:
+Version 0.5 performs the required workflow inside one installed FAP:
 
-- Stock `NFC` app for source read, reader capture, and final verification
-- `/ext/apps/NFC/mfkey.fap` for on-device recovery
-- MFC Workbench is queued after either app and resumes automatically
+- `NfcScanner` classifies the source credential.
+- `NfcPoller` reads MIFARE Classic sectors with the user or system dictionary and saves `MFC_<UID>.nfc`.
+- `NfcListener` collects reader authentication pairs and the local logger appends the official `.mfkey32.log` format.
+- The embedded Crypto-1 recovery worker parses nonce logs, recovers keys, and updates `mf_classic_dict_user.nfc`.
+- Verification semantically loads saved NFC files and requires `mf_classic_is_card_read()` before reporting completion.
+
+The embedded nonce parser is packaged as a hidden `.fal` asset for memory management; it is part of the Workbench package and is not a separately installed or launched application.
 
 The dashboard inspects these official file contracts:
 
@@ -36,18 +40,16 @@ The dashboard inspects these official file contracts:
 
 `desktop/mfcw.py` constructs an argument vector for `mfkey_desktop_cli --auto`. It does not invoke a shell, download binaries, or silently accept upstream legal terms. The upstream CLI uses the Flipper RPC storage protocol to download nonce logs and upload recovered dictionaries.
 
-## Planned direct integrations
-
-The next slices replace stock-app navigation while preserving the same file formats:
+## Implemented vertical slices
 
 1. Direct protocol scan and explicit MIFARE Classic classification.
-2. In-app source read with sector coverage reporting.
+2. In-app source read with sector/key coverage reporting and NFC-file saving.
 3. In-app MIFARE Classic listener using `MfClassicListenerEventTypeAuthContextPartCollected`.
 4. Local logger compatible with the official `.mfkey32.log` format.
-5. Embedded MFKey recovery as a separately attributed GPL module.
-6. Verification based on actual sector/key coverage rather than file presence.
+5. Embedded, separately attributed GPL recovery engine with progress and cancellation.
+6. Verification based on actual full-sector coverage rather than file presence.
 
-Keeping these as vertical slices allows each NFC hardware path to be verified on a real Flipper and reader before the next one lands.
+Each NFC hardware path is independently testable. Desktop recovery remains optional for acceleration and interoperability.
 
 ## Trust and safety model
 
