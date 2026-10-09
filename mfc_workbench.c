@@ -514,10 +514,29 @@ static bool custom_event_callback(void* context, uint32_t event) {
                                                      "Not enough free RAM";
         FuriString* text = furi_string_alloc();
         if(success) {
-            furi_string_printf(
-                text,
-                "Recovered %d unique keys.\nUser dictionary updated.\nRe-read to verify sectors.",
-                status.unique_cracked);
+            const MfcRecoveryOutcome outcome =
+                mfc_recovery_outcome(status.completed, status.total, status.unique_cracked);
+            if(outcome == MfcRecoveryOutcomeKeysAdded) {
+                furi_string_printf(
+                    text,
+                    "Added %d new keys.\nMatched %d/%d nonce pairs.\nRe-read to verify sectors.",
+                    status.unique_cracked,
+                    status.completed,
+                    status.total);
+            } else if(outcome == MfcRecoveryOutcomeAlreadyKnown) {
+                furi_string_printf(
+                    text,
+                    "All %d nonce pairs matched\nkeys already in dictionaries.\nNo new keys needed.",
+                    status.total);
+            } else if(outcome == MfcRecoveryOutcomeNoMatch) {
+                furi_string_printf(
+                    text,
+                    "No valid key recovered.\nMatched %d/%d nonce pairs.\nCapture the reader again.",
+                    status.completed,
+                    status.total);
+            } else {
+                furi_string_set_str(text, "No nonce pairs were found.\nCapture the reader first.");
+            }
         } else {
             furi_string_set_str(text, error_text);
         }
