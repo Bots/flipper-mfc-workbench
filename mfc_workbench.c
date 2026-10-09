@@ -9,21 +9,26 @@
 #include <nfc/nfc.h>
 #include <nfc/nfc_device.h>
 #include <nfc/nfc_listener.h>
+#include <nfc/nfc_poller.h>
 #include <nfc/nfc_scanner.h>
 #include <nfc/protocols/iso14443_3a/iso14443_3a.h>
 #include <nfc/protocols/mf_classic/mf_classic.h>
 #include <nfc/protocols/mf_classic/mf_classic_listener.h>
+#include <nfc/protocols/mf_classic/mf_classic_poller.h>
 #include <storage/storage.h>
+#include <toolbox/keys_dict.h>
 
 #include "src/card_classification.h"
 #include "src/capture_policy.h"
 #include "src/mfkey32_logger.h"
+#include "src/read_result.h"
 #include "src/workflow_state.h"
 
 #define NFC_FOLDER       EXT_PATH("nfc")
 #define MFKEY32_LOG_PATH EXT_PATH("nfc/.mfkey32.log")
 #define NESTED_LOG_PATH  EXT_PATH("nfc/.nested.log")
 #define USER_DICT_PATH   EXT_PATH("nfc/assets/mf_classic_dict_user.nfc")
+#define SYSTEM_DICT_PATH EXT_PATH("nfc/assets/mf_classic_dict.nfc")
 #define MFKEY_APP_PATH   EXT_PATH("apps/NFC/mfkey.fap")
 
 #define VIEW_MENU            0
@@ -35,6 +40,9 @@ typedef enum {
     CustomEventScanClassic = 100,
     CustomEventScanUnsupported,
     CustomEventCaptureComplete,
+    CustomEventReadProgress,
+    CustomEventReadComplete,
+    CustomEventReadFailed,
 } WorkbenchCustomEvent;
 
 typedef enum {
@@ -61,6 +69,14 @@ typedef struct {
     NfcListener* listener;
     Mfkey32Logger* mfkey32_logger;
     bool capture_active;
+    NfcPoller* poller;
+    NfcDevice* read_device;
+    MfClassicData* read_seed;
+    KeysDict* read_dict;
+    bool read_active;
+    uint8_t read_sectors;
+    uint8_t read_keys;
+    uint8_t read_total_sectors;
 } WorkbenchApp;
 
 static bool path_exists(WorkbenchApp* app, const char* path) {
@@ -183,6 +199,118 @@ static void stop_capture(WorkbenchApp* app) {
     }
 }
 
+static void stop_card_read(WorkbenchApp* app) {
+    if(app->poller) {
+        nfc_poller_stop(app->poller);
+        nfc_poller_free(app->poller);
+        app->poller = NULL;
+    }
+    if(app->read_dict) {
+        keys_dict_free(app->read_dict);
+        app->read_dict = NULL;
+    }
+    if(app->read_seed) {
+        mf_classic_free(app->read_seed);
+        app->read_seed = NULL;
+    }
+    app->read_active = false;
+}
+
+static NfcCommand card_read_callback(NfcGenericEvent event, void* context) {
+    WorkbenchApp* app = context;
+    furi_assert(event.protocol == NfcProtocolMfClassic);
+    furi_assert(event.event_data);
+
+    MfClassicPollerEvent* mfc_event = event.event_data;
+    switch(mfc_event->type) {
+    case MfClassicPollerEventTypeRequestMode: {
+        const MfClassicData* detected = nfc_poller_get_data(app->poller);
+        mf_classic_copy(app->read_seed, detected);
+        app->read_total_sectors = mf_classic_get_total_sectors_num(app->read_seed->type);
+        mfc_event->data->poller_mode.mode = MfClassicPollerModeDictAttackStandard;
+        mfc_event->data->poller_mode.data = app->read_seed;
+        break;
+    }
+    case MfClassicPollerEventTypeRequestKey: {
+        MfClassicKey key = {0};
+        const bool provided =
+            keys_dict_get_next_key(app->read_dict, key.data, sizeof(MfClassicKey));
+        mfc_event->data->key_request_data.key = key;
+        mfc_event->data->key_request_data.key_provided = provided;
+        break;
+    }
+    case MfClassicPollerEventTypeNextSector:
+    case MfClassicPollerEventTypeKeyAttackStop:
+        keys_dict_rewind(app->read_dict);
+        break;
+    case MfClassicPollerEventTypeDataUpdate:
+        app->read_sectors = mfc_event->data->data_update.sectors_read;
+        app->read_keys = mfc_event->data->data_update.keys_found;
+        view_dispatcher_send_custom_event(app->dispatcher, CustomEventReadProgress);
+        break;
+    case MfClassicPollerEventTypeSuccess:
+        nfc_device_set_data(
+            app->read_device, NfcProtocolMfClassic, nfc_poller_get_data(app->poller));
+        view_dispatcher_send_custom_event(app->dispatcher, CustomEventReadComplete);
+        return NfcCommandStop;
+    case MfClassicPollerEventTypeFail:
+        view_dispatcher_send_custom_event(app->dispatcher, CustomEventReadFailed);
+        return NfcCommandStop;
+    default:
+        break;
+    }
+
+    return NfcCommandContinue;
+}
+
+static KeysDict* open_read_dictionary(void) {
+    const char* paths[] = {USER_DICT_PATH, SYSTEM_DICT_PATH};
+    for(size_t i = 0; i < COUNT_OF(paths); i++) {
+        if(!keys_dict_check_presence(paths[i])) continue;
+        KeysDict* dict = keys_dict_alloc(paths[i], KeysDictModeOpenExisting, sizeof(MfClassicKey));
+        if(keys_dict_get_total_keys(dict) > 0) return dict;
+        keys_dict_free(dict);
+    }
+    return NULL;
+}
+
+static bool start_card_read(WorkbenchApp* app) {
+    stop_capture(app);
+    stop_card_read(app);
+
+    app->read_dict = open_read_dictionary();
+    if(!app->read_dict) {
+        show_message(
+            app,
+            "No key dictionary",
+            "Install the NFC system\ndictionary or recover keys\nbefore reading sectors.",
+            "Back",
+            NULL);
+        view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+        return false;
+    }
+
+    app->read_seed = mf_classic_alloc();
+    app->poller = nfc_poller_alloc(app->nfc, NfcProtocolMfClassic);
+    app->read_sectors = 0;
+    app->read_keys = 0;
+    app->read_total_sectors = 0;
+    app->read_active = true;
+
+    popup_reset(app->popup);
+    popup_set_header(app->popup, "Reading source fob", 64, 10, AlignCenter, AlignTop);
+    popup_set_text(
+        app->popup,
+        "Keep the fob against\nthe Flipper\nSectors: 0",
+        64,
+        34,
+        AlignCenter,
+        AlignCenter);
+    view_dispatcher_switch_to_view(app->dispatcher, VIEW_SCAN);
+    nfc_poller_start(app->poller, card_read_callback, app);
+    return true;
+}
+
 static NfcCommand capture_listener_callback(NfcGenericEvent event, void* context) {
     WorkbenchApp* app = context;
     furi_assert(event.protocol == NfcProtocolMfClassic);
@@ -266,8 +394,60 @@ static void start_scan(WorkbenchApp* app) {
     nfc_scanner_start(app->scanner, scan_callback, app);
 }
 
+static bool save_read_device(WorkbenchApp* app, FuriString* saved_path) {
+    const MfClassicData* data = nfc_device_get_data(app->read_device, NfcProtocolMfClassic);
+    size_t uid_len = 0;
+    const uint8_t* uid = mf_classic_get_uid(data, &uid_len);
+    char filename[64];
+    if(!mfc_read_build_filename(uid, uid_len, filename, sizeof(filename))) return false;
+
+    storage_simply_mkdir(app->storage, NFC_FOLDER);
+    furi_string_printf(saved_path, "%s/%s", NFC_FOLDER, filename);
+    return nfc_device_save(app->read_device, furi_string_get_cstr(saved_path));
+}
+
 static bool custom_event_callback(void* context, uint32_t event) {
     WorkbenchApp* app = context;
+
+    if(event == CustomEventReadProgress) {
+        if(!app->read_active) return true;
+        FuriString* text = furi_string_alloc_printf(
+            "Keep the fob against\nthe Flipper\nSectors: %u/%u  Keys: %u",
+            app->read_sectors,
+            app->read_total_sectors,
+            app->read_keys);
+        popup_set_text(app->popup, furi_string_get_cstr(text), 64, 34, AlignCenter, AlignCenter);
+        furi_string_free(text);
+        return true;
+    }
+
+    if(event == CustomEventReadComplete || event == CustomEventReadFailed) {
+        if(!app->read_active) return true;
+
+        const bool poller_succeeded = event == CustomEventReadComplete;
+        stop_card_read(app);
+        popup_reset(app->popup);
+
+        FuriString* saved_path = furi_string_alloc();
+        const bool saved = poller_succeeded && save_read_device(app, saved_path);
+        FuriString* result = furi_string_alloc_printf(
+            "Sectors: %u/%u\nKeys: %u/%u\n%s",
+            app->read_sectors,
+            app->read_total_sectors,
+            app->read_keys,
+            app->read_total_sectors * 2U,
+            saved ? furi_string_get_cstr(saved_path) : "Save failed");
+        show_message(
+            app,
+            poller_succeeded ? (saved ? "Source fob saved" : "Read finished") : "Read failed",
+            furi_string_get_cstr(result),
+            "Back",
+            NULL);
+        furi_string_free(result);
+        furi_string_free(saved_path);
+        view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+        return true;
+    }
 
     if(event == CustomEventCaptureComplete) {
         if(!app->capture_active) return true;
@@ -299,13 +479,8 @@ static bool custom_event_callback(void* context, uint32_t event) {
     popup_reset(app->popup);
 
     if(event == CustomEventScanClassic) {
-        if(confirm_action(
-               app,
-               "MIFARE Classic found",
-               "Compatible credential.\nOpen NFC next to read and\nsave the source fob?")) {
-            launch_then_return(app, "NFC");
-            return true;
-        }
+        start_card_read(app);
+        return true;
     } else {
         show_message(
             app,
@@ -360,14 +535,14 @@ static void menu_callback(void* context, uint32_t index) {
         if(confirm_action(
                app,
                "Verify recovered keys",
-               "Open NFC Read again. A full\nsector read confirms the keys\nwere imported successfully.")) {
-            launch_then_return(app, "NFC");
+               "Re-read the source fob now.\nWorkbench will report full\nsector and key coverage.")) {
+            start_scan(app);
         }
         break;
     case ActionAbout:
         show_message(
             app,
-            "MFC Workbench 0.3",
+            "MFC Workbench 0.4",
             "For MIFARE Classic cards\nyou own or have explicit\npermission to test. GPLv3.",
             "Back",
             NULL);
@@ -379,6 +554,12 @@ static void menu_callback(void* context, uint32_t index) {
 
 static bool navigation_callback(void* context) {
     WorkbenchApp* app = context;
+    if(app->read_active) {
+        stop_card_read(app);
+        popup_reset(app->popup);
+        view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+        return true;
+    }
     if(app->capture_active) {
         stop_capture(app);
         popup_reset(app->popup);
@@ -410,6 +591,14 @@ static WorkbenchApp* app_alloc(void) {
     app->listener = NULL;
     app->mfkey32_logger = NULL;
     app->capture_active = false;
+    app->poller = NULL;
+    app->read_device = nfc_device_alloc();
+    app->read_seed = NULL;
+    app->read_dict = NULL;
+    app->read_active = false;
+    app->read_sectors = 0;
+    app->read_keys = 0;
+    app->read_total_sectors = 0;
 
     submenu_set_header(app->menu, "MFC Workbench");
     submenu_add_item(app->menu, "Workflow status", ActionStatus, menu_callback, app);
@@ -432,11 +621,13 @@ static WorkbenchApp* app_alloc(void) {
 static void app_free(WorkbenchApp* app) {
     stop_scan(app);
     stop_capture(app);
+    stop_card_read(app);
     view_dispatcher_remove_view(app->dispatcher, VIEW_MENU);
     view_dispatcher_remove_view(app->dispatcher, VIEW_SCAN);
     popup_free(app->popup);
     submenu_free(app->menu);
     view_dispatcher_free(app->dispatcher);
+    nfc_device_free(app->read_device);
     nfc_free(app->nfc);
     furi_record_close(RECORD_DIALOGS);
     furi_record_close(RECORD_STORAGE);

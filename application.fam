@@ -10,5 +10,5 @@ App(
     fap_category="NFC",
     fap_author="Bots",
     fap_description="Guided MIFARE Classic recovery workflow",
-    fap_version="0.3.0",
+    fap_version="0.4.0",
 )
