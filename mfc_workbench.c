@@ -1,12 +1,16 @@
 #include <dialogs/dialogs.h>
 #include <furi.h>
 #include <gui/gui.h>
+#include <gui/modules/popup.h>
 #include <gui/modules/submenu.h>
 #include <gui/view_dispatcher.h>
 #include <loader/loader.h>
+#include <nfc/nfc.h>
 #include <nfc/nfc_device.h>
+#include <nfc/nfc_scanner.h>
 #include <storage/storage.h>
 
+#include "src/card_classification.h"
 #include "src/workflow_state.h"
 
 #define NFC_FOLDER       EXT_PATH("nfc")
@@ -16,7 +20,13 @@
 #define MFKEY_APP_PATH   EXT_PATH("apps/NFC/mfkey.fap")
 
 #define VIEW_MENU      0
+#define VIEW_SCAN      1
 #define FILE_NAME_SIZE 128
+
+typedef enum {
+    CustomEventScanClassic = 100,
+    CustomEventScanUnsupported,
+} WorkbenchCustomEvent;
 
 typedef enum {
     ActionStatus,
@@ -32,23 +42,21 @@ typedef struct {
     Gui* gui;
     ViewDispatcher* dispatcher;
     Submenu* menu;
+    Popup* popup;
     Loader* loader;
     Storage* storage;
     DialogsApp* dialogs;
+    Nfc* nfc;
+    NfcScanner* scanner;
+    bool scan_active;
 } WorkbenchApp;
-
-typedef enum {
-    SavedCardStatusNone,
-    SavedCardStatusMifareClassic,
-    SavedCardStatusUnsupported,
-} SavedCardStatus;
 
 static bool path_exists(WorkbenchApp* app, const char* path) {
     return storage_common_stat(app->storage, path, NULL) == FSE_OK;
 }
 
-static SavedCardStatus inspect_saved_cards(WorkbenchApp* app) {
-    SavedCardStatus status = SavedCardStatusNone;
+static MfcCardFamily inspect_saved_cards(WorkbenchApp* app) {
+    MfcCardFamily status = MfcCardFamilyUnknown;
     File* directory = storage_file_alloc(app->storage);
     NfcDevice* device = nfc_device_alloc();
     FuriString* path = furi_string_alloc();
@@ -63,10 +71,10 @@ static SavedCardStatus inspect_saved_cards(WorkbenchApp* app) {
                 nfc_device_clear(device);
                 if(nfc_device_load(device, furi_string_get_cstr(path))) {
                     if(nfc_device_get_protocol(device) == NfcProtocolMfClassic) {
-                        status = SavedCardStatusMifareClassic;
+                        status = MfcCardFamilyMifareClassic;
                         break;
                     }
-                    status = SavedCardStatusUnsupported;
+                    status = MfcCardFamilyUnsupported;
                 }
             }
         }
@@ -114,11 +122,11 @@ static void launch_then_return(WorkbenchApp* app, const char* target) {
 }
 
 static MfcWorkflowArtifacts inspect_artifacts(WorkbenchApp* app) {
-    SavedCardStatus card_status = inspect_saved_cards(app);
+    MfcCardFamily card_status = inspect_saved_cards(app);
     MfcWorkflowArtifacts artifacts = {
         .authorized = true,
-        .card_present = card_status != SavedCardStatusNone,
-        .card_is_mifare_classic = card_status == SavedCardStatusMifareClassic,
+        .card_present = card_status != MfcCardFamilyUnknown,
+        .card_is_mifare_classic = card_status == MfcCardFamilyMifareClassic,
         .reader_nonces_present = path_exists(app, MFKEY32_LOG_PATH) ||
                                  path_exists(app, NESTED_LOG_PATH),
         .recovered_keys_present = path_exists(app, USER_DICT_PATH),
@@ -140,6 +148,73 @@ static void show_status(WorkbenchApp* app) {
     furi_string_free(text);
 }
 
+static void stop_scan(WorkbenchApp* app) {
+    if(app->scan_active) {
+        nfc_scanner_stop(app->scanner);
+        nfc_scanner_free(app->scanner);
+        app->scanner = NULL;
+        app->scan_active = false;
+    }
+}
+
+static void scan_callback(NfcScannerEvent event, void* context) {
+    WorkbenchApp* app = context;
+    if(event.type != NfcScannerEventTypeDetected) return;
+
+    bool has_mifare_classic = false;
+    for(size_t i = 0; i < event.data.protocol_num; i++) {
+        if(event.data.protocols[i] == NfcProtocolMfClassic) {
+            has_mifare_classic = true;
+            break;
+        }
+    }
+
+    MfcCardFamily family = mfc_card_classify(event.data.protocol_num > 0, has_mifare_classic);
+    uint32_t custom_event = family == MfcCardFamilyMifareClassic ? CustomEventScanClassic :
+                                                                   CustomEventScanUnsupported;
+    view_dispatcher_send_custom_event(app->dispatcher, custom_event);
+}
+
+static void start_scan(WorkbenchApp* app) {
+    popup_reset(app->popup);
+    popup_set_header(app->popup, "Scanning fob", 64, 10, AlignCenter, AlignTop);
+    popup_set_text(
+        app->popup, "Hold it against the\nFlipper's back", 64, 34, AlignCenter, AlignCenter);
+    view_dispatcher_switch_to_view(app->dispatcher, VIEW_SCAN);
+
+    app->scanner = nfc_scanner_alloc(app->nfc);
+    app->scan_active = true;
+    nfc_scanner_start(app->scanner, scan_callback, app);
+}
+
+static bool custom_event_callback(void* context, uint32_t event) {
+    WorkbenchApp* app = context;
+    if(event != CustomEventScanClassic && event != CustomEventScanUnsupported) return false;
+
+    stop_scan(app);
+    popup_reset(app->popup);
+
+    if(event == CustomEventScanClassic) {
+        if(confirm_action(
+               app,
+               "MIFARE Classic found",
+               "Compatible credential.\nOpen NFC next to read and\nsave the source fob?")) {
+            launch_then_return(app, "NFC");
+            return true;
+        }
+    } else {
+        show_message(
+            app,
+            "Not MIFARE Classic",
+            "This NFC credential is not\nsupported by the current\nMFKey workflow.",
+            "Back",
+            NULL);
+    }
+
+    view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+    return true;
+}
+
 static void menu_callback(void* context, uint32_t index) {
     WorkbenchApp* app = context;
     switch(index) {
@@ -147,12 +222,7 @@ static void menu_callback(void* context, uint32_t index) {
         show_status(app);
         break;
     case ActionReadCard:
-        if(confirm_action(
-               app,
-               "Read source fob",
-               "The NFC app opens next.\nChoose Read, hold the fob\nstill, then save the file.")) {
-            launch_then_return(app, "NFC");
-        }
+        start_scan(app);
         break;
     case ActionCaptureReader:
         if(confirm_action(
@@ -193,7 +263,7 @@ static void menu_callback(void* context, uint32_t index) {
     case ActionAbout:
         show_message(
             app,
-            "MFC Workbench 0.1",
+            "MFC Workbench 0.2",
             "For MIFARE Classic cards\nyou own or have explicit\npermission to test. GPLv3.",
             "Back",
             NULL);
@@ -205,6 +275,12 @@ static void menu_callback(void* context, uint32_t index) {
 
 static bool navigation_callback(void* context) {
     WorkbenchApp* app = context;
+    if(app->scan_active) {
+        stop_scan(app);
+        popup_reset(app->popup);
+        view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+        return true;
+    }
     view_dispatcher_stop(app->dispatcher);
     return true;
 }
@@ -215,12 +291,16 @@ static WorkbenchApp* app_alloc(void) {
     app->loader = furi_record_open(RECORD_LOADER);
     app->storage = furi_record_open(RECORD_STORAGE);
     app->dialogs = furi_record_open(RECORD_DIALOGS);
+    app->nfc = nfc_alloc();
     app->dispatcher = view_dispatcher_alloc();
     app->menu = submenu_alloc();
+    app->popup = popup_alloc();
+    app->scanner = NULL;
+    app->scan_active = false;
 
     submenu_set_header(app->menu, "MFC Workbench");
     submenu_add_item(app->menu, "Workflow status", ActionStatus, menu_callback, app);
-    submenu_add_item(app->menu, "1. Read source fob", ActionReadCard, menu_callback, app);
+    submenu_add_item(app->menu, "1. Scan/read source fob", ActionReadCard, menu_callback, app);
     submenu_add_item(app->menu, "2. Capture reader", ActionCaptureReader, menu_callback, app);
     submenu_add_item(app->menu, "3A. Recover on Flipper", ActionRecoverDevice, menu_callback, app);
     submenu_add_item(app->menu, "3B. Desktop handoff", ActionRecoverDesktop, menu_callback, app);
@@ -228,16 +308,22 @@ static WorkbenchApp* app_alloc(void) {
     submenu_add_item(app->menu, "About", ActionAbout, menu_callback, app);
 
     view_dispatcher_add_view(app->dispatcher, VIEW_MENU, submenu_get_view(app->menu));
+    view_dispatcher_add_view(app->dispatcher, VIEW_SCAN, popup_get_view(app->popup));
     view_dispatcher_set_navigation_event_callback(app->dispatcher, navigation_callback);
+    view_dispatcher_set_custom_event_callback(app->dispatcher, custom_event_callback);
     view_dispatcher_set_event_callback_context(app->dispatcher, app);
     view_dispatcher_attach_to_gui(app->dispatcher, app->gui, ViewDispatcherTypeFullscreen);
     return app;
 }
 
 static void app_free(WorkbenchApp* app) {
+    stop_scan(app);
     view_dispatcher_remove_view(app->dispatcher, VIEW_MENU);
+    view_dispatcher_remove_view(app->dispatcher, VIEW_SCAN);
+    popup_free(app->popup);
     submenu_free(app->menu);
     view_dispatcher_free(app->dispatcher);
+    nfc_free(app->nfc);
     furi_record_close(RECORD_DIALOGS);
     furi_record_close(RECORD_STORAGE);
     furi_record_close(RECORD_LOADER);

@@ -5,8 +5,9 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -pedantic
 
 test: test-c test-python
 
-test-c: build/test_workflow_state
+test-c: build/test_workflow_state build/test_card_classification
 	./build/test_workflow_state
+	./build/test_card_classification
 
 test-python:
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
@@ -14,6 +15,10 @@ test-python:
 build/test_workflow_state: tests/test_workflow_state.c src/workflow_state.c src/workflow_state.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -Isrc tests/test_workflow_state.c src/workflow_state.c -o $@
+
+build/test_card_classification: tests/test_card_classification.c src/card_classification.c src/card_classification.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Isrc tests/test_card_classification.c src/card_classification.c -o $@
 
 clean:
 	rm -rf build dist
