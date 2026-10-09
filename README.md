@@ -16,15 +16,16 @@ This project targets credentials that identify as MIFARE Classic 1K/4K. It does 
 
 ## Current state
 
-The first working slice is available on the `feat/workflow-foundation` branch:
+The current development build includes:
 
 - A buildable Flipper Zero FAP with an authorization gate and step-by-step menu.
+- Direct on-device NFC protocol scanning rejects non-MIFARE-Classic credentials before recovery.
 - Artifact detection for saved NFC files, `.mfkey32.log`/`.nested.log`, and the user key dictionary.
 - Deferred launch into the stock NFC and MFKey apps, with automatic return to MFC Workbench.
 - A tested desktop handoff wrapper for `mfkey_desktop_cli --auto`.
 - Host tests for workflow ordering and desktop command construction.
 
-Direct in-app card polling and reader nonce capture are the next implementation slices. The current version deliberately uses the maintained stock NFC/MFKey implementations instead of duplicating fragile protocol code before those integrations are tested.
+Direct in-app card polling and reader nonce capture are the next implementation slices. The current version scans and classifies the source credential directly, then uses the maintained stock NFC/MFKey implementations for reading and recovery until those integrations are hardware-tested.
 
 ## Build
 

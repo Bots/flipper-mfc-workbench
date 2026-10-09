@@ -1,5 +1,6 @@
 .ufbt/
 .vscode/
+.serena/
 dist/
 build/
 __pycache__/
