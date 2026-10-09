@@ -1,0 +1,14 @@
+App(
+    appid="mfc_workbench",
+    name="MFC Workbench",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="mfc_workbench_main",
+    requires=["gui", "storage"],
+    targets=["f7"],
+    stack_size=4 * 1024,
+    sources=["mfc_workbench.c", "src/*.c"],
+    fap_category="NFC",
+    fap_author="Bots",
+    fap_description="Guided MIFARE Classic recovery workflow",
+    fap_version="0.1.0",
+)
