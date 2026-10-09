@@ -20,12 +20,12 @@ The current development build includes:
 
 - A buildable Flipper Zero FAP with an authorization gate and step-by-step menu.
 - Direct on-device NFC protocol scanning rejects non-MIFARE-Classic credentials before recovery.
+- Direct in-app reader nonce capture writes MFKey32-compatible authentication pairs without launching the stock NFC app.
 - Artifact detection for saved NFC files, `.mfkey32.log`/`.nested.log`, and the user key dictionary.
-- Deferred launch into the stock NFC and MFKey apps, with automatic return to MFC Workbench.
 - A tested desktop handoff wrapper for `mfkey_desktop_cli --auto`.
-- Host tests for workflow ordering and desktop command construction.
+- Host tests for workflow ordering, capture completion, and desktop command construction.
 
-Direct in-app card polling and reader nonce capture are the next implementation slices. The current version scans and classifies the source credential directly, then uses the maintained stock NFC/MFKey implementations for reading and recovery until those integrations are hardware-tested.
+Direct in-app card polling and embedded MFKey recovery are the next implementation slices. The current version scans/classifies credentials and captures reader authentication pairs directly; source-card reading and recovery still use maintained external implementations until their replacements are hardware-tested.
 
 ## Build
 

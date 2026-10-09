@@ -1,5 +1,6 @@
 #include <dialogs/dialogs.h>
 #include <furi.h>
+#include <furi_hal_random.h>
 #include <gui/gui.h>
 #include <gui/modules/popup.h>
 #include <gui/modules/submenu.h>
@@ -7,10 +8,16 @@
 #include <loader/loader.h>
 #include <nfc/nfc.h>
 #include <nfc/nfc_device.h>
+#include <nfc/nfc_listener.h>
 #include <nfc/nfc_scanner.h>
+#include <nfc/protocols/iso14443_3a/iso14443_3a.h>
+#include <nfc/protocols/mf_classic/mf_classic.h>
+#include <nfc/protocols/mf_classic/mf_classic_listener.h>
 #include <storage/storage.h>
 
 #include "src/card_classification.h"
+#include "src/capture_policy.h"
+#include "src/mfkey32_logger.h"
 #include "src/workflow_state.h"
 
 #define NFC_FOLDER       EXT_PATH("nfc")
@@ -19,13 +26,15 @@
 #define USER_DICT_PATH   EXT_PATH("nfc/assets/mf_classic_dict_user.nfc")
 #define MFKEY_APP_PATH   EXT_PATH("apps/NFC/mfkey.fap")
 
-#define VIEW_MENU      0
-#define VIEW_SCAN      1
-#define FILE_NAME_SIZE 128
+#define VIEW_MENU            0
+#define VIEW_SCAN            1
+#define FILE_NAME_SIZE       128
+#define CAPTURE_TARGET_PAIRS 1U
 
 typedef enum {
     CustomEventScanClassic = 100,
     CustomEventScanUnsupported,
+    CustomEventCaptureComplete,
 } WorkbenchCustomEvent;
 
 typedef enum {
@@ -49,6 +58,9 @@ typedef struct {
     Nfc* nfc;
     NfcScanner* scanner;
     bool scan_active;
+    NfcListener* listener;
+    Mfkey32Logger* mfkey32_logger;
+    bool capture_active;
 } WorkbenchApp;
 
 static bool path_exists(WorkbenchApp* app, const char* path) {
@@ -157,6 +169,73 @@ static void stop_scan(WorkbenchApp* app) {
     }
 }
 
+static void stop_capture(WorkbenchApp* app) {
+    if(app->listener) {
+        nfc_listener_stop(app->listener);
+        nfc_listener_free(app->listener);
+        app->listener = NULL;
+    }
+
+    app->capture_active = false;
+    if(app->mfkey32_logger) {
+        mfkey32_logger_free(app->mfkey32_logger);
+        app->mfkey32_logger = NULL;
+    }
+}
+
+static NfcCommand capture_listener_callback(NfcGenericEvent event, void* context) {
+    WorkbenchApp* app = context;
+    furi_assert(event.protocol == NfcProtocolMfClassic);
+    furi_assert(event.event_data);
+
+    MfClassicListenerEvent* mfc_event = event.event_data;
+    if(mfc_event->type == MfClassicListenerEventTypeAuthContextPartCollected) {
+        mfkey32_logger_add_nonce(app->mfkey32_logger, &mfc_event->data->auth_context);
+        if(mfc_capture_should_finish(
+               mfkey32_logger_get_params_num(app->mfkey32_logger), CAPTURE_TARGET_PAIRS)) {
+            view_dispatcher_send_custom_event(app->dispatcher, CustomEventCaptureComplete);
+        }
+    }
+
+    return NfcCommandContinue;
+}
+
+static void start_capture(WorkbenchApp* app) {
+    stop_scan(app);
+    stop_capture(app);
+
+    Iso14443_3aData iso3_data = {
+        .uid_len = 7,
+        .uid = {0},
+        .atqa = {0x44, 0x00},
+        .sak = 0x08,
+    };
+    iso3_data.uid[0] = 0x04;
+    furi_hal_random_fill_buf(&iso3_data.uid[1], iso3_data.uid_len - 1);
+
+    MfClassicData* mfc_data = mf_classic_alloc();
+    mfc_data->type = MfClassicType4k;
+    iso14443_3a_copy(mfc_data->iso14443_3a_data, &iso3_data);
+
+    app->mfkey32_logger = mfkey32_logger_alloc(iso14443_3a_get_cuid(&iso3_data));
+    app->listener = nfc_listener_alloc(app->nfc, NfcProtocolMfClassic, mfc_data);
+    mf_classic_free(mfc_data);
+
+    popup_reset(app->popup);
+    popup_set_header(app->popup, "Capturing reader", 64, 10, AlignCenter, AlignTop);
+    popup_set_text(
+        app->popup,
+        "Hold Flipper against\nthe authorized reader\nuntil capture completes",
+        64,
+        34,
+        AlignCenter,
+        AlignCenter);
+    view_dispatcher_switch_to_view(app->dispatcher, VIEW_SCAN);
+
+    app->capture_active = true;
+    nfc_listener_start(app->listener, capture_listener_callback, app);
+}
+
 static void scan_callback(NfcScannerEvent event, void* context) {
     WorkbenchApp* app = context;
     if(event.type != NfcScannerEventTypeDetected) return;
@@ -189,6 +268,31 @@ static void start_scan(WorkbenchApp* app) {
 
 static bool custom_event_callback(void* context, uint32_t event) {
     WorkbenchApp* app = context;
+
+    if(event == CustomEventCaptureComplete) {
+        if(!app->capture_active) return true;
+
+        app->capture_active = false;
+        nfc_listener_stop(app->listener);
+        nfc_listener_free(app->listener);
+        app->listener = NULL;
+        storage_simply_mkdir(app->storage, NFC_FOLDER);
+        const bool saved = mfkey32_logger_save_params(app->mfkey32_logger, MFKEY32_LOG_PATH);
+        mfkey32_logger_free(app->mfkey32_logger);
+        app->mfkey32_logger = NULL;
+
+        popup_reset(app->popup);
+        show_message(
+            app,
+            saved ? "Reader captured" : "Save failed",
+            saved ? "Authentication pair saved.\nReady for key recovery." :
+                    "Could not append the\nMFKey32 nonce log.",
+            "Back",
+            NULL);
+        view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+        return true;
+    }
+
     if(event != CustomEventScanClassic && event != CustomEventScanUnsupported) return false;
 
     stop_scan(app);
@@ -228,8 +332,8 @@ static void menu_callback(void* context, uint32_t index) {
         if(confirm_action(
                app,
                "Capture reader",
-               "NFC > Extra Actions >\nDetect Reader. Touch the\nreader only with permission.")) {
-            launch_then_return(app, "NFC");
+               "Touch the reader only with\npermission. Workbench will\ncapture one auth pair.")) {
+            start_capture(app);
         }
         break;
     case ActionRecoverDevice:
@@ -263,7 +367,7 @@ static void menu_callback(void* context, uint32_t index) {
     case ActionAbout:
         show_message(
             app,
-            "MFC Workbench 0.2",
+            "MFC Workbench 0.3",
             "For MIFARE Classic cards\nyou own or have explicit\npermission to test. GPLv3.",
             "Back",
             NULL);
@@ -275,6 +379,12 @@ static void menu_callback(void* context, uint32_t index) {
 
 static bool navigation_callback(void* context) {
     WorkbenchApp* app = context;
+    if(app->capture_active) {
+        stop_capture(app);
+        popup_reset(app->popup);
+        view_dispatcher_switch_to_view(app->dispatcher, VIEW_MENU);
+        return true;
+    }
     if(app->scan_active) {
         stop_scan(app);
         popup_reset(app->popup);
@@ -297,6 +407,9 @@ static WorkbenchApp* app_alloc(void) {
     app->popup = popup_alloc();
     app->scanner = NULL;
     app->scan_active = false;
+    app->listener = NULL;
+    app->mfkey32_logger = NULL;
+    app->capture_active = false;
 
     submenu_set_header(app->menu, "MFC Workbench");
     submenu_add_item(app->menu, "Workflow status", ActionStatus, menu_callback, app);
@@ -318,6 +431,7 @@ static WorkbenchApp* app_alloc(void) {
 
 static void app_free(WorkbenchApp* app) {
     stop_scan(app);
+    stop_capture(app);
     view_dispatcher_remove_view(app->dispatcher, VIEW_MENU);
     view_dispatcher_remove_view(app->dispatcher, VIEW_SCAN);
     popup_free(app->popup);
