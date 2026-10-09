@@ -5,10 +5,11 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -pedantic
 
 test: test-c test-python
 
-test-c: build/test_workflow_state build/test_card_classification build/test_capture_policy
+test-c: build/test_workflow_state build/test_card_classification build/test_capture_policy build/test_read_result
 	./build/test_workflow_state
 	./build/test_card_classification
 	./build/test_capture_policy
+	./build/test_read_result
 
 test-python:
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
@@ -24,6 +25,10 @@ build/test_card_classification: tests/test_card_classification.c src/card_classi
 build/test_capture_policy: tests/test_capture_policy.c src/capture_policy.c src/capture_policy.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -Isrc tests/test_capture_policy.c src/capture_policy.c -o $@
+
+build/test_read_result: tests/test_read_result.c src/read_result.c src/read_result.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Isrc tests/test_read_result.c src/read_result.c -o $@
 
 clean:
 	rm -rf build dist
